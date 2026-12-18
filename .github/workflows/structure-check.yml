@@ -81,6 +81,56 @@ jobs:
               else
                 echo "✅ Bash script exists"
               fi
+
+              # Demo scripts must deploy through shared/scripts/deploy-cdk, never call cdk
+              # directly. Direct calls bypass the shared dep install / import check / bootstrap /
+              # exit-code handling and are how platform-specific deploy bugs ship (see #165).
+              # Command lines only: comments, echo/Write-Host hints and throw messages are ignored.
+              # NEW demos (no README on main) fail; EXISTING offenders warn until migrated.
+              DIRECT_CDK=""
+              for SCRIPT in "$DEMO"/*.ps1 "$DEMO"/*.sh "$DEMO"/scripts/*.ps1 "$DEMO"/scripts/*.sh; do
+                [ -f "$SCRIPT" ] || continue
+                if grep -vE '^\s*(#|echo\b|Write-Host\b|throw\b)' "$SCRIPT" \
+                   | grep -qE '(^|[[:space:];(&|])(npx\s+(-y\s+)?)?cdk\s+(deploy|bootstrap|destroy)\b'; then
+                  DIRECT_CDK="$DIRECT_CDK $SCRIPT"
+                fi
+              done
+              if [ -n "$DIRECT_CDK" ]; then
+                if [ -z "$(git ls-tree --name-only origin/main "$DEMO/README.md")" ]; then
+                  echo "❌ New demo calls cdk directly; deploy through shared/scripts/deploy-cdk.{ps1,sh} instead:"
+                  EXIT_CODE=1
+                else
+                  echo "⚠️  Calls cdk directly instead of shared/scripts/deploy-cdk.{ps1,sh} (pre-existing; migrate when touching these scripts):"
+                fi
+                for S in $DIRECT_CDK; do echo "   $S"; done
+              else
+                echo "✅ CDK deployment goes through the shared script"
+              fi
+            fi
+
+            # Check CDK infrastructure exists (required unless .no-deploy)
+            if [ ! -f "$DEMO/.no-deploy" ]; then
+              CDK_DIR=$(find "$DEMO" -type d -name "cdk" -path "*/infrastructure/*" -o -type d -name "cdk" | head -1)
+              if [ -z "$CDK_DIR" ]; then
+                echo "❌ Missing CDK infrastructure (no cdk/ directory found). CDK is required — SAM/CloudFormation/Terraform-only is not accepted."
+                EXIT_CODE=1
+              else
+                echo "✅ CDK directory exists: $CDK_DIR"
+                # cdk.json "app" must be platform-neutral (python3 app.py / npx ts-node ...).
+                # A virtualenv path only exists on POSIX: a Windows venv has Scripts\python.exe
+                # and no bin/, so synth fails there before anything is deployed.
+                VENV_APP=$(grep -lE '"app"\s*:\s*"[^"]*(\.venv|/bin/python|Scripts[/\\]python)' "$CDK_DIR"/cdk.json 2>/dev/null || true)
+                if [ -n "$VENV_APP" ]; then
+                  if [ -z "$(git ls-tree --name-only origin/main "$DEMO/README.md")" ]; then
+                    echo "❌ $CDK_DIR/cdk.json \"app\" points at a virtualenv interpreter; use \"python3 app.py\" (shared deploy-cdk installs the deps)"
+                    EXIT_CODE=1
+                  else
+                    echo "⚠️  $CDK_DIR/cdk.json \"app\" points at a virtualenv interpreter (pre-existing; switch to \"python3 app.py\" when touching this demo)"
+                  fi
+                else
+                  echo "✅ cdk.json app command is platform-neutral"
+                fi
+              fi
             fi
 
             # Check for solution adoption tracking in CDK app file
@@ -92,6 +142,22 @@ jobs:
               else
                 echo "✅ Solution adoption tracking present"
               fi
+            elif [ ! -f "$DEMO/.no-deploy" ]; then
+              echo "❌ No CDK app file (app.py or app.ts) found — cannot verify solution adoption tracking"
+              EXIT_CODE=1
+            fi
+
+            # Check for prohibited files (demos must not duplicate repo-level governance)
+            PROHIBITED_FILES="CONTRIBUTING.md CODE_OF_CONDUCT.md LICENSE NOTICE"
+            for PROHIBITED in $PROHIBITED_FILES; do
+              if [ -f "$DEMO/$PROHIBITED" ]; then
+                echo "❌ Prohibited file: $PROHIBITED (use repo-level file instead — see contributor guide)"
+                EXIT_CODE=1
+              fi
+            done
+            if [ -d "$DEMO/.github" ]; then
+              echo "❌ Prohibited directory: .github/ (demo-level GitHub config not allowed)"
+              EXIT_CODE=1
             fi
 
             # Check for hardcoded regions (excluding docs, comments, and fallbacks)
@@ -115,42 +181,48 @@ jobs:
 
           exit $EXIT_CODE
 
-      - name: Label deploy-exempt PRs
-        if: always()
-        uses: actions/github-script@v7
-        with:
-          script: |
-            // Check if any demo used .no-deploy by looking at the step output
-            const output = `${{ steps.detect.outputs.demos }}`;
-            const fs = require('fs');
-            const demos = output.trim().split('\n').filter(Boolean);
-            const exemptDemos = [];
-            for (const demo of demos) {
-              try {
-                fs.accessSync(`${demo}/.no-deploy`);
-                exemptDemos.push(demo);
-              } catch {}
-            }
-            if (exemptDemos.length > 0) {
-              const demoList = exemptDemos.map(d => `- \`${d}\``).join('\n');
-              try {
-                await github.rest.issues.addLabels({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  issue_number: context.issue.number,
-                  labels: ['deploy-exempt']
-                });
-              } catch (e) {
-                core.warning(`Could not add label: ${e.message}`);
-              }
-              try {
-                await github.rest.issues.createComment({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  issue_number: context.issue.number,
-                  body: `## ℹ️ Deploy-Exempt Demos\n\nThe following demos use a \`.no-deploy\` marker (no deployment scripts required):\n\n${demoList}\n\nPlease verify the exemption is appropriate during review.`
-                });
-              } catch (e) {
-                core.warning(`Could not post comment: ${e.message}`);
-              }
-            }
+      - name: Check llms.txt catalog for changed demos
+        run: |
+          # PR-SCOPED catalog check: only enforce llms.txt for demos THIS PR
+          # touches, so a contributor is never blocked by pre-existing drift
+          # someone else introduced. Rules:
+          #   - a demo README added in this PR  -> must be listed in llms.txt
+          #   - a demo README removed in this PR -> must be delisted from llms.txt
+          # Repo-wide stale/missing sweeps are handled by a separate scheduled
+          # maintainer-notification job, not this contributor gate.
+          PILLARS="security cost-optimization operations-automation resilience observability"
+          PILLAR_RE="($(echo "$PILLARS" | tr ' ' '|'))"
+
+          # Demo README paths this PR added / deleted (two levels deep only).
+          ADDED=$(git diff --name-status --diff-filter=A origin/main...HEAD \
+            | awk '{print $2}' \
+            | grep -oE "^${PILLAR_RE}/[^/]+/README\.md$" | sort -u || true)
+          REMOVED=$(git diff --name-status --diff-filter=D origin/main...HEAD \
+            | awk '{print $2}' \
+            | grep -oE "^${PILLAR_RE}/[^/]+/README\.md$" | sort -u || true)
+
+          # Currently-catalogued demo links in llms.txt.
+          grep -oE "${PILLAR_RE}/[^)]+/README\.md" llms.txt | sort -u > /tmp/listed.txt
+
+          RC=0
+          for path in $ADDED; do
+            if grep -qxF "$path" /tmp/listed.txt; then
+              echo "✅ Added demo listed in llms.txt: $path"
+            else
+              echo "❌ Added demo not in llms.txt (add a catalog entry): $path"
+              RC=1
+            fi
+          done
+          for path in $REMOVED; do
+            if grep -qxF "$path" /tmp/listed.txt; then
+              echo "❌ Removed demo still in llms.txt (delete its catalog entry): $path"
+              RC=1
+            else
+              echo "✅ Removed demo delisted from llms.txt: $path"
+            fi
+          done
+
+          if [ -z "$ADDED$REMOVED" ]; then
+            echo "No demo README added or removed in this PR — llms.txt check skipped."
+          fi
+          exit $RC

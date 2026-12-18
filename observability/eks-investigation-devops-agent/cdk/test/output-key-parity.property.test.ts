@@ -64,6 +64,7 @@ function synthesizeAll(env: string, arch: string) {
     eksSecurityGroup: net.eksSecurityGroup,
     nodeInstanceType: arch === 'arm64' ? 't4g.medium' : 't3.medium',
     nodeArchitecture: arch, nodeDesiredCapacity: 2,
+    kubernetesVersion: '1.36',
   });
   const pipeline = new PipelineStack(app, `DevOpsAgentEksPipeline-${region}`, {
     env: cdkEnv, environment: env, projectName, eksNodeArchitecture: arch,
@@ -81,7 +82,8 @@ function synthesizeAll(env: string, arch: string) {
     env: cdkEnv, environment: env, projectName,
     eksClusterName: compute.clusterName,
     webhookUrl: 'https://example.com/webhook',
-    webhookSecret: 'test-secret',
+    webhookSecretArn: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:test-webhook-secret-AbCdEf',  // pragma: allowlist secret
+    webhookSecretRegion: 'us-east-1',  // pragma: allowlist secret
     criticalAlarmsTopicArn: monitoring.criticalAlarmsTopicArn,
   });
 
